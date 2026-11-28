@@ -8,6 +8,330 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
 <script src="https://cdn.tailwindcss.com"></script>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+  body { font-family: 'Inter', sans-serif; background: #f8f6f2; }
+  #reader { position: relative; width: 100%; height: 260px; background: #111; border-radius: 12px; overflow: hidden; }
+  #reader video { width: 100%; height: 100%; object-fit: cover; display: block; }
+  #mirino { position: absolute; left: 5%; right: 5%; top: 30%; bottom: 30%; border: 3px solid rgba(255,255,255,.85); border-radius: 10px; box-shadow: 0 0 0 999px rgba(0,0,0,.35); pointer-events: none; }
+  #mirino::after { content: ''; position: absolute; left: 4%; right: 4%; top: 50%; border-top: 2px solid #bb2d2e; }
+  .flash-ok { background: #059669 !important; }
+  .flash-dup { background: #d97706 !important; }
+  .flash-err { background: #bb2d2e !important; }
+</style>
+</head>
+<body class="min-h-screen">
+<div class="max-w-md mx-auto pb-10">
+  <header class="bg-[#bb2d2e] text-white px-4 py-3 shadow">
+    <h1 class="text-lg font-extrabold tracking-wide uppercase">Cuore Barcode</h1>
+    <p class="text-xs opacity-90">Appello referenze tra gli scaffali</p>
+  </header>
+
+  <!-- Lista -->
+  <section class="px-4 pt-4">
+    <label class="text-xs font-semibold text-gray-500 uppercase">Lista</label>
+    <div class="flex gap-2 mt-1">
+      <select id="selLista" class="flex-1 border border-gray-300 rounded-lg px-3 py-2 bg-white text-base"></select>
+      <button id="btnNuova" class="px-3 rounded-lg border border-[#bb2d2e] text-[#bb2d2e] font-semibold">+ Nuova</button>
+    </div>
+    <div id="boxNuova" class="hidden flex gap-2 mt-2">
+      <input id="inNuova" class="flex-1 border border-gray-300 rounded-lg px-3 py-2 text-base" placeholder="Nome nuova lista (es. Scaffale A)">
+      <button id="btnCreaLista" class="px-3 rounded-lg bg-[#bb2d2e] text-white font-semibold">Crea</button>
+    </div>
+  </section>
+
+  <!-- Fotocamera -->
+  <section class="px-4 pt-4">
+    <div id="reader"><video id="video" playsinline muted autoplay></video><div id="mirino" class="hidden"></div></div>
+    <p class="text-xs text-gray-500 mt-2">Tieni il bollino dentro il riquadro, a 10–20 cm, ben illuminato.</p>
+    <button id="btnCam" class="w-full mt-3 py-3 rounded-xl bg-[#bb2d2e] text-white font-bold text-lg shadow">Avvia fotocamera</button>
+    <div id="stato" class="mt-3 rounded-xl px-4 py-3 bg-gray-700 text-white text-center font-semibold transition-colors">Pronto</div>
+  </section>
+
+  <!-- Inserimento manuale -->
+  <section class="px-4 pt-4">
+    <details class="bg-white rounded-xl border border-gray-200 px-4 py-2">
+      <summary class="text-sm font-semibold text-gray-600">Bollino illeggibile? Scrivilo a mano</summary>
+      <div class="flex gap-2 my-2">
+        <input id="inManuale" inputmode="numeric" class="flex-1 border border-gray-300 rounded-lg px-3 py-2 text-base font-mono" placeholder="9 cifre Minsan o EAN">
+        <button id="btnManuale" class="px-3 rounded-lg bg-gray-800 text-white font-semibold">Aggiungi</button>
+      </div>
+    </details>
+  </section>
+
+  <!-- Ultime scansioni -->
+  <section class="px-4 pt-4">
+    <div class="flex justify-between items-baseline">
+      <h2 class="text-sm font-extrabold text-[#bb2d2e] uppercase">Ultime scansioni</h2>
+      <span id="contatore" class="text-sm text-gray-500"></span>
+    </div>
+    <ul id="ultime" class="mt-2 space-y-2"></ul>
+  </section>
+</div>
+
+<script>
+/* ===== Impostazioni ===== */
+const VERIFICA_CONTROLLO = true;   // verifica la cifra di controllo del Minsan e dell'EAN (scarta le letture sbagliate)
+const API_URL = 'https://script.google.com/macros/s/AKfycbw32xGTakZgr3IFEIGb3rG4WAS69jVUXvaxE2obbe-V0fka4Ys8hKwimn_E8-tAx6Nw/exec'; // web app Cuore Barcode (Apps Script)
+const PAUSA_MS = 1500;             // pausa dopo ogni lettura riuscita
+
+/* ===== Chiamate al motore ===== */
+function api(action, params) {
+  params = params || {};
+  if (typeof google !== 'undefined' && google.script && google.script.run) {
+    return new Promise((res, rej) => google.script.run
+      .withSuccessHandler(r => (r && r.ok) ? res(r) : rej(new Error((r && r.errore) || 'Errore')))
+      .withFailureHandler(rej)
+      .api(action, params));
+  }
+  params.action = action;
+  return fetch(API_URL, { method: 'POST', body: JSON.stringify(params) })
+    .then(r => r.json()).then(r => { if (!r.ok) throw new Error(r.errore); return r; });
+}
+
+/* ===== Decodifica codici ===== */
+const B32 = '0123456789BCDFGHJKLMNPQRSTUVWXYZ';
+function controlloMinsan(c) {           // c = 9 cifre, l'ultima è il controllo
+  let s = 0;
+  for (let i = 0; i < 8; i++) {
+    let d = +c[i];
+    if (i % 2 === 1) { d *= 2; if (d > 9) d -= 9; }
+    s += d;
+  }
+  return (s % 10) === +c[8];
+}
+function controlloEan(c) {
+  let s = 0;
+  const n = c.length;
+  for (let i = 0; i < n - 1; i++) s += (+c[i]) * (((n - 1 - i) % 2 === 1) ? 3 : 1);
+  return ((10 - (s % 10)) % 10) === +c[n - 1];
+}
+function normalizza(raw) {
+  const t = String(raw || '').trim().toUpperCase().replace(/\s/g, '');
+  let c = null, tipo = null;
+  if (/^A?\d{9}$/.test(t)) { c = t.replace(/^A/, ''); tipo = 'Minsan'; }
+  else if (/^[0-9BCDFGHJKLMNPQRSTUVWXYZ]{6}$/.test(t)) {          // Code 32 letto come Code 39
+    let n = 0; for (const ch of t) n = n * 32 + B32.indexOf(ch);
+    c = String(n).padStart(9, '0'); tipo = 'Minsan';
+  }
+  else if (/^\d{13}$/.test(t) || /^\d{8}$/.test(t)) { c = t; tipo = 'EAN'; }
+  if (!c) return null;
+  if (VERIFICA_CONTROLLO) {
+    const ok = tipo === 'Minsan' ? controlloMinsan(c) : controlloEan(c);
+    if (!ok) return null;
+  }
+  return { codice: c, tipo: tipo };
+}
+
+/* ===== Stato pagina ===== */
+let righe = [];            // righe della lista corrente
+let scanner = null, attivo = false, inPausa = false;
+const $ = id => document.getElementById(id);
+
+function listaCorrente() { return $('selLista').value; }
+function salvaPref(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+function leggiPref(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+
+function mostraStato(testo, tipo) {
+  const el = $('stato');
+  el.textContent = testo;
+  el.classList.remove('flash-ok', 'flash-dup', 'flash-err');
+  if (tipo) el.classList.add('flash-' + tipo);
+}
+
+let audioCtx = null;
+function bip(freq, durata) {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.frequency.value = freq; o.connect(g); g.connect(audioCtx.destination);
+    g.gain.value = 0.15; o.start(); o.stop(audioCtx.currentTime + durata);
+  } catch (e) {}
+}
+function vibra(ms) { try { navigator.vibrate && navigator.vibrate(ms); } catch (e) {} }
+
+function disegnaUltime() {
+  const ul = $('ultime');
+  ul.innerHTML = '';
+  righe.slice(-8).reverse().forEach(r => {
+    const li = document.createElement('li');
+    li.className = 'bg-white rounded-xl border border-gray-200 px-4 py-2 flex items-center justify-between';
+    li.innerHTML = '<div><div class="font-mono text-lg font-semibold">' + r.codice + '</div>' +
+      '<div class="text-xs text-gray-500">' + r.tipo + ' · ' + (r.ora || 'adesso') + (r.fatto ? ' · fatto' : '') + '</div></div>';
+    if (r.id) {
+      const b = document.createElement('button');
+      b.className = 'text-gray-400 text-xl px-2';
+      b.textContent = '✕';
+      b.onclick = () => eliminaRiga(r, b);
+      li.appendChild(b);
+    }
+    ul.appendChild(li);
+  });
+  $('contatore').textContent = righe.length + ' referenze';
+}
+
+async function eliminaRiga(r, btn) {
+  if (btn.dataset.conferma !== '1') {
+    btn.dataset.conferma = '1'; btn.textContent = 'Elimina?'; btn.className = 'text-[#bb2d2e] text-sm font-semibold px-2';
+    setTimeout(() => { btn.dataset.conferma = ''; btn.textContent = '✕'; btn.className = 'text-gray-400 text-xl px-2'; }, 3000);
+    return;
+  }
+  try { await api('elimina', { id: r.id }); righe = righe.filter(x => x !== r); disegnaUltime(); mostraStato('Eliminato ' + r.codice); }
+  catch (e) { mostraStato(e.message, 'err'); }
+}
+
+async function caricaListe(selezione) {
+  const r = await api('liste', {});
+  const sel = $('selLista');
+  sel.innerHTML = '';
+  r.liste.forEach(l => {
+    const o = document.createElement('option');
+    o.value = l.nome; o.textContent = l.nome + ' (' + l.totale + ')';
+    sel.appendChild(o);
+  });
+  const pref = selezione || leggiPref('cb_lista');
+  if (pref && r.liste.some(l => l.nome === pref)) sel.value = pref;
+  if (!r.liste.length) mostraStato('Nessuna lista aperta: creane una con + Nuova', 'dup');
+  await caricaRighe();
+}
+
+async function caricaRighe() {
+  if (!listaCorrente()) { righe = []; disegnaUltime(); return; }
+  salvaPref('cb_lista', listaCorrente());
+  const r = await api('righe', { lista: listaCorrente() });
+  righe = r.righe;
+  disegnaUltime();
+}
+
+async function registra(lettura) {
+  if (!listaCorrente()) { mostraStato('Scegli o crea una lista', 'err'); return; }
+  if (righe.some(r => r.codice === lettura.codice)) {
+    mostraStato('Già in lista: ' + lettura.codice, 'dup'); bip(440, 0.25); vibra([60, 60, 60]); return;
+  }
+  const riga = { codice: lettura.codice, tipo: lettura.tipo, ora: '', fatto: false };
+  righe.push(riga); disegnaUltime();
+  mostraStato('✓ ' + lettura.codice, 'ok'); bip(1200, 0.12); vibra(80);
+  try {
+    const r = await api('aggiungi', { lista: listaCorrente(), codice: lettura.codice, tipo: lettura.tipo });
+    if (r.duplicato) { righe = righe.filter(x => x !== riga); mostraStato('Già in lista: ' + lettura.codice, 'dup'); }
+    else { riga.id = r.id; riga.ora = new Date().toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' }); }
+    disegnaUltime();
+  } catch (e) {
+    righe = righe.filter(x => x !== riga); disegnaUltime();
+    mostraStato('Non salvato: ' + e.message, 'err'); bip(200, 0.4); vibra(400);
+  }
+}
+
+function onLettura(testo) {
+  if (inPausa) return;
+  const l = normalizza(testo);
+  if (!l) return;                         // lettura sbagliata: la ignora e continua a cercare
+  inPausa = true;
+  setTimeout(() => { inPausa = false; }, PAUSA_MS);
+  registra(l);
+}
+
+/* ===== Fotocamera e lettore =====
+   Su Android usa il lettore nativo del telefono; dove manca (iPhone) usa ZXing in WebAssembly. */
+const FORMATI = ['code_39', 'code_32', 'ean_13', 'ean_8'];
+let detector = null, stream = null, timerLoop = null, occupato = false;
+const canvas = document.createElement('canvas');
+const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+async function creaDetector() {
+  if ('BarcodeDetector' in window) {
+    try {
+      const sup = await window.BarcodeDetector.getSupportedFormats();
+      if (sup.includes('code_39') && sup.includes('ean_13')) return new window.BarcodeDetector({ formats: FORMATI.filter(f => sup.includes(f)) });
+    } catch (e) {}
+  }
+  const mod = await import('https://fastly.jsdelivr.net/npm/barcode-detector@3.2.5/+esm');
+  return new mod.BarcodeDetector({ formats: FORMATI });
+}
+
+async function leggiFotogramma() {
+  const v = $('video');
+  if (!attivo || occupato || v.readyState < 2) return;
+  occupato = true;
+  try {
+    const w = v.videoWidth, h = v.videoHeight;
+    const bandaH = Math.floor(h * 0.45);                       // fascia centrale, dove sta il mirino
+    canvas.width = w; canvas.height = bandaH;
+    ctx.drawImage(v, 0, Math.floor((h - bandaH) / 2), w, bandaH, 0, 0, w, bandaH);
+    const risultati = await detector.detect(canvas);
+    for (const r of risultati) onLettura(r.rawValue);
+  } catch (e) {}
+  occupato = false;
+}
+
+async function fermaCamera() {
+  clearInterval(timerLoop); timerLoop = null;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; attivo = false;
+  $('mirino').classList.add('hidden');
+  $('btnCam').textContent = 'Avvia fotocamera';
+}
+
+async function avviaCamera() {
+  if (attivo) { await fermaCamera(); mostraStato('Fotocamera ferma'); return; }
+  bip(1, 0.01); // sblocca l'audio su iPhone
+  mostraStato('Avvio fotocamera…');
+  try {
+    if (!detector) detector = await creaDetector();
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+    });
+    const track = stream.getVideoTracks()[0];
+    try {
+      const cap = track.getCapabilities ? track.getCapabilities() : {};
+      if (cap.focusMode && cap.focusMode.includes('continuous')) await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] });
+    } catch (e) {}
+    const v = $('video');
+    v.srcObject = stream;
+    await v.play();
+    attivo = true;
+    $('mirino').classList.remove('hidden');
+    $('btnCam').textContent = 'Ferma fotocamera';
+    mostraStato('Inquadra il bollino in orizzontale');
+    timerLoop = setInterval(leggiFotogramma, 150);
+  } catch (e) {
+    await fermaCamera();
+    mostraStato('Fotocamera non disponibile: ' + (e.message || e), 'err');
+  }
+}
+
+/* ===== Eventi ===== */
+$('btnCam').onclick = avviaCamera;
+$('selLista').onchange = () => caricaRighe().catch(e => mostraStato(e.message, 'err'));
+$('btnNuova').onclick = () => { $('boxNuova').classList.toggle('hidden'); $('inNuova').focus(); };
+$('btnCreaLista').onclick = async () => {
+  const nome = $('inNuova').value.trim();
+  if (!nome) return;
+  try { await api('nuovaLista', { nome: nome }); $('inNuova').value = ''; $('boxNuova').classList.add('hidden'); await caricaListe(nome); mostraStato('Lista "' + nome + '" creata', 'ok'); }
+  catch (e) { mostraStato(e.message, 'err'); }
+};
+$('btnManuale').onclick = () => {
+  const l = normalizza($('inManuale').value);
+  if (!l) { mostraStato('Codice non valido: controlla le cifre', 'err'); return; }
+  $('inManuale').value = '';
+  registra(l);
+};
+
+caricaListe().catch(e => mostraStato('Errore di collegamento: ' + e.message, 'err'));
+</script>
+</body>
+</html>
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<title>Cuore Barcode</title>
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#bb2d2e">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<script src="https://cdn.tailwindcss.com"></script>
 <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&display=swap" rel="stylesheet">
 <style>
